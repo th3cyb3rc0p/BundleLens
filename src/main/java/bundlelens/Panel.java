@@ -1,5 +1,11 @@
 package bundlelens;
 
+import burp.api.montoya.core.ByteArray;
+import burp.api.montoya.ui.UserInterface;
+import burp.api.montoya.ui.editor.*;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.awt.*;
 import java.io.File;
 import java.nio.file.Path;
@@ -13,6 +19,7 @@ import static bundlelens.Index.*;
 
 final class Panel extends JPanel {
     interface Actions {
+        void diagnostic(String stage,Throwable failure);
         void watch(boolean enabled);
         void loadMap();
         void freeze();
@@ -36,6 +43,9 @@ final class Panel extends JPanel {
     private Snapshot snapshot=new Index().snapshot(0);
     private final Actions actions;
     private final Frame frame;
+    private final javax.swing.Timer debounce=new javax.swing.Timer(180,e->filter());
+    private SwingWorker<List<Line>,Void> search;
+    private boolean disposed;
     private final String[] guidance={
         "Highlight multiple versions or identical bytes at other URLs. Select a row for its SHA-384 digest.",
         "Highlight mixed results or differences. A comparison requires both the page and the script.",
@@ -45,9 +55,10 @@ final class Panel extends JPanel {
         "Highlight pages that reached the tag limit. Only static script elements are counted.",
         "Structural counts only. Field names and scalar values are discarded.",
         "Only synthetic markers generated here are tested. Empty results do not establish absence of sensitive data."};
-    Panel(Actions actions,Frame frame) {
+    Panel(Actions actions,Frame frame,UserInterface burp) {
         super(new BorderLayout(8,8));
         this.actions=actions;this.frame=frame;
+        debounce.setRepeats(false);
         setBorder(BorderFactory.createEmptyBorder(9,12,8,12));
         JLabel brand=new JLabel("BundleLens");
         brand.setFont(brand.getFont().deriveFont(Font.BOLD,brand.getFont().getSize2D()+5));
@@ -59,7 +70,7 @@ final class Panel extends JPanel {
         top.add(line(new JLabel("Filter"),query,focus,Box.createHorizontalStrut(8),baseline));
         add(top,BorderLayout.NORTH);
         for(Section s:Section.values()) {
-            Grid grid=new Grid(s);grids.put(s,grid);
+            Grid grid=new Grid(s,burp);grids.put(s,grid);
             if(s==Section.MARKERS) {
                 var page=new JPanel(new BorderLayout(4,5));
                 var head=new JPanel(new BorderLayout(4,3));
@@ -72,6 +83,7 @@ final class Panel extends JPanel {
         add(tabs);
         var foot=new JPanel(new GridLayout(2,1,0,5));foot.add(caption);foot.add(status);
         add(foot,BorderLayout.SOUTH);
+        watch.setToolTipText("Controls live capture and, in Professional, passive audit reports. Manual imports remain available.");
         watch.addActionListener(e->actions.watch(watch.isSelected()));
         load.addActionListener(e->actions.loadMap());
         freeze.addActionListener(e->{
@@ -88,9 +100,9 @@ final class Panel extends JPanel {
         focus.addActionListener(e->filter());
         tabs.addChangeListener(e->filter());
         query.getDocument().addDocumentListener(new DocumentListener(){
-            public void insertUpdate(DocumentEvent e){filter();}
-            public void removeUpdate(DocumentEvent e){filter();}
-            public void changedUpdate(DocumentEvent e){filter();}
+            public void insertUpdate(DocumentEvent e){scheduleFilter();}
+            public void removeUpdate(DocumentEvent e){scheduleFilter();}
+            public void changedUpdate(DocumentEvent e){scheduleFilter();}
         });
         update(snapshot);
     }
@@ -101,6 +113,7 @@ final class Panel extends JPanel {
         return bar;
     }
     void update(Snapshot s) {
+        if(disposed)return;
         snapshot=s;
         totals.setText(s.stats());
         freeze.setEnabled(s.scripts()>0);
@@ -113,15 +126,58 @@ final class Panel extends JPanel {
         }
         filter();
     }
+    void dispose() {
+        disposed=true;
+        cancelSearch();
+        for(Grid grid:grids.values())grid.invalidateRows();
+        snapshot=new Index().snapshot(0);
+    }
+    private void cancelSearch() {
+        debounce.stop();
+        if(search!=null){search.cancel(true);search=null;}
+    }
+    private void scheduleFilter() {
+        cancelSearch();
+        if(!disposed)debounce.restart();
+    }
     private void filter() {
-        if(tabs.getSelectedIndex()<0)return;
+        cancelSearch();
+        if(disposed||tabs.getSelectedIndex()<0)return;
         Section section=Section.values()[tabs.getSelectedIndex()];
         String q=query.getText().strip().toLowerCase(Locale.ROOT);
+        boolean highlights=focus.isSelected();
         List<Line> all=snapshot.tables().get(section);
-        List<Line> visible=all.stream().filter(r->!focus.isSelected()||r.attention())
-                .filter(r->q.isBlank()||matches(r,section,q)).toList();
+        if(all.isEmpty()||(!highlights&&q.isEmpty())) {
+            showRows(section,all,all.size());
+            return;
+        }
+        // The worker sees immutable rows only. A newer query, tab or snapshot retires it.
+        search=new SwingWorker<>() {
+            @Override protected List<Line> doInBackground() {
+                List<Line> result=new ArrayList<>();
+                for(Line row:all) {
+                    if(isCancelled())return List.of();
+                    if((!highlights||row.attention())&&(q.isEmpty()||matches(row,section,q)))result.add(row);
+                }
+                return List.copyOf(result);
+            }
+            @Override protected void done() {
+                if(disposed||search!=this||isCancelled())return;
+                search=null;
+                try {showRows(section,get(),all.size());}
+                catch(CancellationException ignored) { /* replaced by a newer filter */ }
+                catch(InterruptedException ex) {Thread.currentThread().interrupt();}
+                catch(ExecutionException | RuntimeException ex) {
+                    actions.diagnostic("table search",ex);
+                    status.setText("Search failed. See the extension error log.");
+                }
+            }
+        };
+        search.execute();
+    }
+    private void showRows(Section section,List<Line> visible,int total) {
         grids.get(section).replace(visible);
-        caption.setText(visible.size()+" / "+all.size()+"   ·   "+guidance[section.ordinal()]);
+        caption.setText(visible.size()+" / "+total+"   ·   "+guidance[section.ordinal()]);
     }
     private static boolean matches(Line r,Section section,String q) {
         for(int i=0;i<section.columns.size();i++)if(String.valueOf(r.cell(i)).toLowerCase(Locale.ROOT).contains(q))return true;
@@ -146,10 +202,11 @@ final class Panel extends JPanel {
         final Section section;
         List<Line> items=List.of();
         final JTable table;
-        final JTextArea detail=new JTextArea(8,30);
+        final RawEditor detail;
+        private String shown;
         final JSplitPane split;
         private String keep;
-        Grid(Section section) {
+        Grid(Section section,UserInterface burp) {
             this.section=section;table=new JTable(this);
             table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
             table.setAutoCreateRowSorter(true);
@@ -163,11 +220,9 @@ final class Panel extends JPanel {
                 int width=c==0?300:section==Section.INTEGRITY&&c==1?260:115;
                 table.getColumnModel().getColumn(c).setPreferredWidth(width);
             }
-            detail.setEditable(false);detail.setWrapStyleWord(true);detail.setLineWrap(true);
-            detail.setFont(UIManager.getFont("Label.font").deriveFont(Font.PLAIN));
-            detail.setMargin(new Insets(11,14,11,14));
+            detail=burp.createRawEditor(EditorOptions.READ_ONLY,EditorOptions.WRAP_LINES);
             var rows=new JScrollPane(table);rows.setColumnHeaderView(table.getTableHeader());
-            split=new JSplitPane(JSplitPane.VERTICAL_SPLIT,rows,new JScrollPane(detail));
+            split=new JSplitPane(JSplitPane.VERTICAL_SPLIT,rows,detail.uiComponent());
             split.setBorder(null);split.setResizeWeight(.60);
             table.getSelectionModel().addListSelectionListener(e->{if(!e.getValueIsAdjusting())show();});
         }
@@ -182,7 +237,11 @@ final class Panel extends JPanel {
             if(row!=null)keep=row.key();
             String msg=row==null?section==Section.CHANGES?"Set a baseline and recapture scripts to compare releases.":
                     "No matching records. Check the filter or import existing in-scope traffic.":row.details();
-            if(!msg.equals(detail.getText())){detail.setText(msg);detail.setCaretPosition(0);}
+            if(!msg.equals(shown)){
+                detail.setContents(ByteArray.byteArray(msg.getBytes(StandardCharsets.UTF_8)));
+                detail.setCaretPosition(0);
+                shown=msg;
+            }
         }
         void invalidateRows(){if(!items.isEmpty())replace(List.of());}
         void replace(List<Line> rows) {

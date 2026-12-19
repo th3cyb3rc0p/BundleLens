@@ -154,26 +154,59 @@ public final class Suite {
                 ok(!report.contains(field),"no raw material in report: "+field);
             ok(report.contains("Asset 1")&&report.contains("Mixed versions")&&report.contains("react"),"safe summaries");
         }
+        var ref=new java.util.concurrent.atomic.AtomicReference<Panel>();
         SwingUtilities.invokeAndWait(()->{
             var panel=new Panel(new Panel.Actions(){
                 public void watch(boolean b){} public void loadMap(){} public void freeze(){}
                 public void clear(){}public void export(Snapshot s,java.nio.file.Path p,boolean j){}
-            },null);
+                public void diagnostic(String stage,Throwable error){throw new AssertionError(stage,error);}
+            },null,AdapterSuite.testUi());
+            ref.set(panel);
             panel.update(data);
             for(Section s:Section.values()) {
                 panel.tabs.setSelectedIndex(s.ordinal());
                 var grid=panel.grids.get(s);
                 ok(grid.items.size()==data.tables().get(s).size(),"display "+s);
                 grid.table.getRowSorter().toggleSortOrder(1);
-                ok(grid.selected()!=null && grid.detail.getText().contains(grid.selected().asset().label()),"selection after sort "+s);
+                ok(grid.selected()!=null && new String(grid.detail.getContents().getBytes(),UTF_8).contains(grid.selected().asset().label()),"selection after sort "+s);
             }
             panel.tabs.setSelectedIndex(1);panel.focus.doClick();
-            ok(panel.grids.get(Section.INTEGRITY).getRowCount()==1,"filter highlights");
-            panel.query.setText("nope");ok(panel.grids.get(Section.INTEGRITY).getRowCount()==0,"search");
+        });
+        var panel=ref.get();
+        var grid=panel.grids.get(Section.INTEGRITY);
+        AdapterSuite.waitFor(()->grid.getRowCount()==1,"filter highlights");
+        SwingUtilities.invokeAndWait(()->{
+            panel.query.setText("MIX");
+            panel.query.setText("nope");
+            ok(grid.getRowCount()==1,"typing waits for debounce");
+        });
+        AdapterSuite.waitFor(()->grid.getRowCount()==0,"latest search wins");
+        SwingUtilities.invokeAndWait(()->panel.query.setText("MIXED"));
+        AdapterSuite.waitFor(()->grid.getRowCount()==1,"case-insensitive search");
+        SwingUtilities.invokeAndWait(()->{
+            panel.query.setText("stale");
+            panel.tabs.setSelectedIndex(0);
+            panel.query.setText("");panel.focus.doClick();
+            ok(panel.grids.get(Section.SCRIPTS).getRowCount()==data.scripts(),"tab switch retires stale work");
+            panel.query.setText("cancel");panel.dispose();
+            ok(panel.grids.values().stream().allMatch(g->g.items.isEmpty()),"dispose clears grids");
         });
     }
+    static void workedExample()throws Exception {
+        var index=new Index();
+        var declaration=tag("/app.js?v=1",hash(384,"/* release A */"));
+        ok(!index.addAndCompare(html(declaration)),"example waits for the script");
+        ok(!index.addAndCompare(js("app.js?v=1","/* release A */")),"example initial match");
+        index.freeze();
+        ok(!index.addAndCompare(js("app.js?v=1","/* release B */")),"one retained version still matches");
+        ok(rows(index,Section.INTEGRITY).get(0).values().contains("Mixed versions")
+                &&index.snapshot(0).changed()==1,"mixed SRI and baseline change are independent");
+        index.clear();
+        index.add(html(declaration));
+        ok(index.addAndCompare(js("app.js?v=1","/* release B */")),"isolated release B differs");
+    }
     public static void main(String[] args)throws Exception {
-        bytes(); tags(); maps(); MarkersSuite.run(); changes(); AdapterSuite.run();
+        bytes(); tags(); maps(); MarkersSuite.run(); workedExample(); AdapterSuite.run();
         System.out.println("PASS   "+count+" assertions across decoding, source maps, integrity, comparison, privacy, UI and Montoya integration");
     }
 }

@@ -24,7 +24,7 @@ final class Export {
             }
             tables.add(new Table(s.label,s.columns,rows));
         }
-        return new Document("1.0.0",Instant.now().toString(),snapshot.frozen()==null?"No baseline":snapshot.frozen().toString(),snapshot.stats(),NOTE,tables);
+        return new Document("1.0.1",Instant.now().toString(),snapshot.frozen()==null?"No baseline":snapshot.frozen().toString(),snapshot.stats(),NOTE,tables);
     }
     static String json(Snapshot s) {
         return new GsonBuilder().setPrettyPrinting().create().toJson(prepare(s))+"\n";

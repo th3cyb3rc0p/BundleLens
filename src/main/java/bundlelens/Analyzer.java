@@ -42,7 +42,8 @@ final class Analyzer {
     }
 
     static Kind kind(URI uri,String mime) {
-        String t=mime.split(";",2)[0].strip().toLowerCase(Locale.ROOT);
+        int delimiter=mime.indexOf(';');
+        String t=(delimiter<0?mime:mime.substring(0,delimiter)).strip().toLowerCase(Locale.ROOT);
         if(JS.contains(t)) return Kind.SCRIPT;
         if(t.equals("text/html")) return Kind.HTML;
         if(t.equals("application/source-map+json") || (uri.getPath().toLowerCase(Locale.ROOT).endsWith(".map")
@@ -54,7 +55,8 @@ final class Analyzer {
 
     static URI web(String value) {
         if (value==null || value.length()>4096) throw new IllegalArgumentException();
-        URI u=URI.create(value.split("#",2)[0]);
+        int fragment=value.indexOf('#');
+        URI u=URI.create(fragment<0?value:value.substring(0,fragment));
         if(u.getHost()==null || u.getRawUserInfo()!=null || u.getHost().contains("%") ||
                 u.getPort()>65535 || u.getPort()==0 || !Set.of("http","https").contains(u.getScheme().toLowerCase(Locale.ROOT)))
             throw new IllegalArgumentException();

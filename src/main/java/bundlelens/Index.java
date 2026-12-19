@@ -4,7 +4,7 @@ import java.time.Instant;
 import java.util.*;
 import static bundlelens.Analyzer.*;
 
-/** Mutated on one worker. A snapshot contains summaries only. */
+/** Shared by the capture worker and passive audits. A snapshot contains summaries only. */
 final class Index {
     static final int MAX_SCRIPTS=500,MAX_PAGES=100,MAX_MAPS=200,VERSIONS=4;
     private final LinkedHashMap<String,History> scripts=new LinkedHashMap<>();
@@ -32,7 +32,7 @@ final class Index {
             index.remove(index.keySet().iterator().next());evictions++;
         }
     }
-    void add(Capture c) {
+    synchronized void add(Capture c) {
         String id=c.loc().id();
         if(!c.hits().isEmpty())keep(hits,id,c,200);
         if(c.shape()!=null)keep(jsonRows,id,c,200);
@@ -42,12 +42,29 @@ final class Index {
         } else if(c.page()!=null)keep(pages,id,c,MAX_PAGES);
         else keep(maps,id,c,MAX_MAPS);
     }
-    void freeze() {
+    // Only consider declarations from the page being audited or referring to the audited script.
+    // Missing, unsupported and mixed comparisons stay in the tab.
+    synchronized boolean addAndCompare(Capture capture) {
+        add(capture);
+        if(capture.page()!=null) {
+            for(Tag tag:capture.page().tags())if(differs(tag))return true;
+        } else if(capture.script()!=null) {
+            for(Capture page:pages.values())for(Tag tag:page.page().tags())
+                if(tag.target().id().equals(capture.loc().id())&&differs(tag))return true;
+        }
+        return false;
+    }
+    private boolean differs(Tag tag) {
+        History h=scripts.get(tag.target().id());
+        return tag.integrity().bits()>0 && h!=null && !h.builds.isEmpty()
+                && h.builds.values().stream().noneMatch(tag.integrity()::matches);
+    }
+    synchronized void freeze() {
         baseline.clear();
         scripts.forEach((id,h)->baseline.put(id,h.latest));
         frozen=scripts.isEmpty()?null:Instant.now();
     }
-    void clear() {scripts.clear();pages.clear();maps.clear();jsonRows.clear();hits.clear();baseline.clear();frozen=null;evictions=0;}
+    synchronized void clear() {scripts.clear();pages.clear();maps.clear();jsonRows.clear();hits.clear();baseline.clear();frozen=null;evictions=0;}
 
     enum Section {
         SCRIPTS("Bundles", "Script","Bytes","Versions","Other copies","Source map","Cache"),
@@ -88,7 +105,7 @@ final class Index {
     }
     private static String labelKey(Location loc,String name){return loc.origin()+" "+name;}
 
-    Snapshot snapshot(long skipped) {
+    synchronized Snapshot snapshot(long skipped) {
         Map<Section,List<Line>> tables=new EnumMap<>(Section.class);
         for(Section s:Section.values())tables.put(s,new ArrayList<>());
         Map<String,Integer> duplicates=new HashMap<>();

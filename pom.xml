@@ -4,8 +4,8 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.github.th3cyb3rc0p</groupId>
   <artifactId>bundlelens</artifactId>
-  <version>1.0.0</version>
-  <name>BundleLens</name>
+  <version>1.0.1</version>
+  <name>BundleLens – JavaScript Integrity Review</name>
   <description>Offline JavaScript build comparisons, source map summaries and integrity review for Burp Suite.</description>
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
